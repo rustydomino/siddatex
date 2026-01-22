@@ -14,6 +14,13 @@
 # Updates:
 #   2026-01-13: add hard year bounds + QC reason for out-of-range candidates
 #   2026-01-13: add date-format prompt (mm/yy, mm/dd/yy, mm/dd/yyyy, etc.)
+#   2026-01-19: CHANGE OUTPUT LOGIC (aggregation by SID)
+#       - Primary extracted output is now ONE ROW PER SID:
+#           1) earliest date found (yyyy-mm)
+#           2) latest date found (yyyy-mm)
+#           3) total UNIQUE dates found
+#       - Duplicates collapse (e.g., 10/19, 10/19, 10/19 => unique count = 1)
+#       - SIDs with no dates are still written with blank earliest/latest and count=0
 #
 # How to run:
 #   1) Put this script in the SAME directory as pathchooser.py
@@ -339,6 +346,7 @@ def parse_date_format(fmt_raw: str) -> Dict[str, Any]:
       - mm/dd/yy
       - mm/dd/yyyy
       - m/d/yy (allowed; less common)
+
     Validation rules (as requested):
       - Only symbols allowed: m, d, y, /
       - Must contain at least one month part and at least one year part
@@ -346,6 +354,7 @@ def parse_date_format(fmt_raw: str) -> Dict[str, Any]:
       - Each part must be all the same letter (e.g., 'mm', 'dd', 'yyyy'), length 1..4
       - Only ONE month part and ONE year part allowed
       - Year part length must be 2 or 4
+
     Returns a spec dict containing:
       - fmt_norm: normalized format string (lower, no spaces)
       - parts: list of (char, length)
@@ -590,6 +599,10 @@ def compute_confidence(segment_type: str, penalty: int) -> int:
       - fallback segment: 75
 
     Then subtract penalty for OCR repair heuristics.
+
+    NOTE: With aggregated-by-SID primary output, we currently don't write per-date
+    confidence to the primary CSV. This function is kept (and still useful for QC
+    / future enhancements).
     """
     base = 90 if segment_type == "bounded" else 75
     score = base - penalty
@@ -856,27 +869,20 @@ def step3_extract_and_write(
       - find RIGHT hits
       - build segments for every LEFT hit (bounded/fallback)
       - extract dates from each segment using format + year bounds
-      - write:
-          1) extracted rows (one per (segment, date-candidate))
-          2) review rows for segments that had 0 dates OR >1 dates OR were fallback,
-             with special QC reason for year-bound filtering:
-             - all_candidates_out_of_range
+
+    Outputs:
+      1) extracted rows: ONE ROW PER SID (earliest yyyy-mm, latest yyyy-mm, unique count)
+         - duplicates collapse via a set per SID
+         - SIDs with no dates are still written with blank earliest/latest and count=0
+      2) review rows for segments that had 0 dates OR >1 dates OR were fallback,
+         with special QC reason for year-bound filtering:
+           - all_candidates_out_of_range
     """
     extracted_header = [
         "SID",
-        "left_anchor",
-        "segment_type",
-        "right_anchor_digits",
-        "date_mm_yy",
-        "date_year_full",
-        "date_iso_ym",
-        "confidence",
-        "flags",
-        "method",
-        "source_row_number",
-        "source_col_number",
-        "source_col_name",
-        "segment_compressed",
+        "earliest_date_iso_ym",
+        "latest_date_iso_ym",
+        "unique_date_count",
     ]
 
     review_header = [
@@ -903,7 +909,7 @@ def step3_extract_and_write(
     segments_with_1_date = 0
     segments_with_multi_dates = 0
 
-    extracted_rows_written = 0
+    extracted_rows_written = 0  # now equals number of SIDs written
     review_rows_written = 0
 
     # Year-bounds instrumentation
@@ -912,6 +918,10 @@ def step3_extract_and_write(
 
     # Per-anchor hit counts
     per_anchor_left_hits = {a["raw"]: 0 for a in anchors}
+
+    # Aggregation: per SID -> set of ISO dates (yyyy-mm)
+    # Using yyyy-mm means min()/max() are chronologically correct lexicographically.
+    per_sid_dates: Dict[str, Set[str]] = {}
 
     logger.info("RUN_START | step3_extract_and_write")
     log_kv(logger, "out_extracted_csv", out_extracted_csv)
@@ -940,6 +950,9 @@ def step3_extract_and_write(
             sid = row[sid_col_idx].strip() if sid_col_idx < len(row) else ""
             if not sid:
                 sid = ""
+
+            # Ensure EVERY SID appears in the aggregated output (even if no dates are ever found)
+            per_sid_dates.setdefault(sid, set())
 
             for cidx in scan_col_idxs:
                 if cidx >= len(row):
@@ -1032,34 +1045,9 @@ def step3_extract_and_write(
                     else:
                         segments_with_multi_dates += 1
 
+                    # Aggregate unique dates per SID
                     for cand in candidates:
-                        flags: List[str] = []
-                        if seg_type == "fallback":
-                            flags.append("missing_right_anchor")
-                        if cand["penalty"] > 0:
-                            flags.append("ocr_repair")
-
-                        confidence = compute_confidence(seg_type, cand["penalty"])
-
-                        w_out.writerow(
-                            [
-                                sid,
-                                left_anchor_raw,
-                                seg_type,
-                                right_digits,
-                                cand["mm_yy"],
-                                cand["year_full"],
-                                cand["iso_ym"],     # still yyyy-mm (what you said you care about)
-                                confidence,
-                                "|".join(flags),
-                                cand["method"],
-                                row_idx_1based_in_file,
-                                col_num_1based,
-                                col_name,
-                                seg_text,
-                            ]
-                        )
-                        extracted_rows_written += 1
+                        per_sid_dates.setdefault(sid, set()).add(cand["iso_ym"])
 
                     needs_review = (len(candidates) != 1) or (seg_type == "fallback")
                     if needs_review:
@@ -1082,6 +1070,21 @@ def step3_extract_and_write(
                         )
                         review_rows_written += 1
 
+        # After scanning everything: write ONE row per SID (including blanks for no dates)
+        for sid_key in sorted(per_sid_dates.keys()):
+            dates = per_sid_dates[sid_key]
+            if dates:
+                earliest = min(dates)
+                latest = max(dates)
+                count = len(dates)
+            else:
+                earliest = ""
+                latest = ""
+                count = 0
+
+            w_out.writerow([sid_key, earliest, latest, count])
+            extracted_rows_written += 1
+
     # Console summary
     print("\n--- Step 3 summary: Date extraction ---")
     print(f"Data rows processed: {total_data_rows}")
@@ -1094,8 +1097,8 @@ def step3_extract_and_write(
     print(f"Segments with >1 dates:    {segments_with_multi_dates}")
     print(f"Segments all out of range: {segments_with_all_candidates_out_of_range}")
     print("")
-    print(f"Extracted rows written: {extracted_rows_written}")
-    print(f"Review rows written:    {review_rows_written}")
+    print(f"Extracted rows written (one per SID): {extracted_rows_written}")
+    print(f"Review rows written:                  {review_rows_written}")
     print("")
     print(f"Century base used for YY -> YYYY (only if format has 'yy'): {century_base}")
     print(f"Valid year bounds: {min_year}–{max_year}")
@@ -1116,7 +1119,7 @@ def step3_extract_and_write(
     log_kv(logger, "segments_with_multi_dates", str(segments_with_multi_dates))
     log_kv(logger, "segments_all_candidates_out_of_range", str(segments_with_all_candidates_out_of_range))
     log_kv(logger, "rejected_by_year_candidates_unique_per_segment", str(total_candidates_rejected_by_year_bounds))
-    log_kv(logger, "extracted_rows_written", str(extracted_rows_written))
+    log_kv(logger, "extracted_rows_written_one_per_sid", str(extracted_rows_written))
     log_kv(logger, "review_rows_written", str(review_rows_written))
 
     logger.info("PER_ANCHOR_LEFT_HITS_BEGIN")
@@ -1138,6 +1141,7 @@ def main() -> None:
       so we finalize the log path after the primary output path is chosen.
     """
     print("Step 3: Build segments (LEFT-first) and extract dates to CSV outputs.")
+    print("Primary output is aggregated by SID: earliest yyyy-mm, latest yyyy-mm, unique date count.")
 
     ts = datetime.now().strftime("%Y%m%d-%H%M")
 
@@ -1255,7 +1259,7 @@ def main() -> None:
         max_value=200,
     )
 
-    # Date format (NEW)
+    # Date format
     fmt_spec = prompt_date_format(logger)
 
     # Year handling (century base + hard bounds)
